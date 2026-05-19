@@ -91,30 +91,6 @@ public final class HTTPHandler: ChannelInboundHandler, @unchecked Sendable {
                 }
             }
 
-        case (.POST, "/v1/audio/transcriptions"):
-            let channel = context.channel
-            channel.eventLoop.execute {
-                Task {
-                    await TranscriptionsHandler.handle(
-                        requestHead: request,
-                        body: bodyBuffer,
-                        channel: channel
-                    )
-                }
-            }
-
-        case (.POST, "/v1/audio/speech"):
-            let channel = context.channel
-            channel.eventLoop.execute {
-                Task {
-                    await TextToSpeechHandler.handle(
-                        requestHead: request,
-                        body: bodyBuffer,
-                        channel: channel
-                    )
-                }
-            }
-
         case (.OPTIONS, _):
             var headers = HTTPHeaders()
 

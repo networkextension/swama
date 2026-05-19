@@ -102,45 +102,14 @@ public enum ModelDownloader {
 
     public static func fetchModel(modelName: String) async throws -> String {
         let resolved = ModelAliasResolver.resolve(name: modelName)
-        let repoIds = resolveRepoIDs(resolvedName: resolved)
-        let allExists = repoIds.allSatisfy { ModelPaths.modelExistsLocally($0) }
 
-        // Check if model already exists locally
-        if allExists {
-            let label = TTSModelResolver.resolve(resolved) != nil
-                ? "TTS"
-                : (ModelAliasResolver.isAudioModel(resolved) ? "Audio" : "Model")
-            print("✅ \(label) already exists: \(resolved)")
-            return resolved
+        if let local = ModelPaths.resolveLocalModelID(resolved) {
+            print("✅ Model already exists: \(local)")
+            return local
         }
 
-        // Handle legacy WhisperKit models (if still needed for compatibility)
-        if resolved.hasPrefix("openai_whisper") {
-            throw ModelPoolError.failedToLoadModel(
-                modelName,
-                NSError(
-                    domain: "SwamaKit.Audio",
-                    code: 0,
-                    userInfo: [
-                        NSLocalizedDescriptionKey: "WhisperKit models are no longer supported. Use MLXAudio whisper models instead (e.g., whisper-large-turbo)"
-                    ]
-                )
-            )
-        }
-
-        // Download the model (works for LLM, Audio, and TTS models)
-        for repoId in repoIds {
-            try await ModelDownloader.downloadModel(resolvedModelName: repoId)
-        }
-
+        try await ModelDownloader.downloadModel(resolvedModelName: resolved)
         return resolved
-    }
-
-    private static func resolveRepoIDs(resolvedName: String) -> [String] {
-        if let ttsModel = TTSModelResolver.resolve(resolvedName) {
-            return TTSModelResolver.repoIDs(for: ttsModel.kind)
-        }
-        return [resolvedName]
     }
 
     // MARK: Internal

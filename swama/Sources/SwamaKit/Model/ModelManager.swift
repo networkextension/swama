@@ -22,9 +22,6 @@ public enum ModelManager {
     private static func scanModelsDirectory(at modelsRootDirectory: URL) -> [ModelInfo] {
         var modelInfos: [ModelInfo] = []
 
-        // Determine if this is the audio models directory (no .swama-meta.json files)
-        let isAudioDirectory = modelsRootDirectory.path.contains("huggingface/models")
-
         let orgDirs: [URL]
         do {
             orgDirs = try FileManager.default.contentsOfDirectory(
@@ -75,41 +72,35 @@ public enum ModelManager {
                 let metaURL = modelDir.appendingPathComponent(".swama-meta.json")
 
                 if FileManager.default.fileExists(atPath: metaURL.path) {
-                    // LLM model with metadata file
                     if let info = parseModelMetadata(metaURL: metaURL, modelID: modelID) {
                         modelInfos.append(info)
                     }
                 }
-                else if isAudioDirectory {
-                    // Audio model without metadata file - create info from directory scan
-                    if let attributes = try? FileManager.default.attributesOfItem(atPath: modelDir.path),
-                       let creationDate = attributes[.creationDate] as? Date
-                    {
-                        let size = directorySize(at: modelDir)
-                        let created = Int(creationDate.timeIntervalSince1970)
-
-                        modelInfos.append(ModelInfo(
-                            id: modelID,
-                            created: created,
-                            sizeInBytes: size,
-                            source: .directoryScan,
-                            rawMetadata: nil
-                        ))
+                else if looksLikeModelDirectory(modelDir) {
+                    if let info = scanDirectoryAsModel(modelDir: modelDir, modelID: modelID) {
+                        modelInfos.append(info)
                     }
                 }
             }
         }
 
-        // Additional: support flat model directories (e.g., ~/.swama/models/llama2/.swama-meta.json)
-        // Only for non-audio directories
-        if !isAudioDirectory {
-            for modelDir in orgDirs {
-                let metaURL = modelDir.appendingPathComponent(".swama-meta.json")
-                if FileManager.default.fileExists(atPath: metaURL.path) {
-                    let modelID = modelDir.lastPathComponent
-                    if let info = parseModelMetadata(metaURL: metaURL, modelID: modelID) {
-                        modelInfos.append(info)
-                    }
+        // Additional: support flat model directories (e.g., ~/.swama/models/llama2/)
+        for modelDir in orgDirs {
+            guard modelDir.hasDirectoryPath else {
+                continue
+            }
+
+            let modelID = modelDir.lastPathComponent
+            let metaURL = modelDir.appendingPathComponent(".swama-meta.json")
+
+            if FileManager.default.fileExists(atPath: metaURL.path) {
+                if let info = parseModelMetadata(metaURL: metaURL, modelID: modelID) {
+                    modelInfos.append(info)
+                }
+            }
+            else if looksLikeModelDirectory(modelDir) {
+                if let info = scanDirectoryAsModel(modelDir: modelDir, modelID: modelID) {
+                    modelInfos.append(info)
                 }
             }
         }
@@ -117,10 +108,35 @@ public enum ModelManager {
         return modelInfos
     }
 
+    /// A directory is treated as a model when it contains a `config.json` file
+    /// (or other tell-tale model files), even without a `.swama-meta.json`.
+    private static func looksLikeModelDirectory(_ url: URL) -> Bool {
+        let signals = ["config.json", "tokenizer.json", "tokenizer_config.json"]
+        for name in signals where FileManager.default
+            .fileExists(atPath: url.appendingPathComponent(name).path)
+        {
+            return true
+        }
+        return false
+    }
+
+    private static func scanDirectoryAsModel(modelDir: URL, modelID: String) -> ModelInfo? {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: modelDir.path)
+        let creationDate = (attrs?[.creationDate] as? Date) ?? Date()
+        let size = directorySize(at: modelDir)
+
+        return ModelInfo(
+            id: modelID,
+            created: Int(creationDate.timeIntervalSince1970),
+            sizeInBytes: size,
+            source: .directoryScan,
+            rawMetadata: nil
+        )
+    }
+
     /// Calculate total size of a directory recursively
     private static func directorySize(at url: URL) -> Int64 {
         var totalSize: Int64 = 0
-
         guard let enumerator = FileManager.default.enumerator(
             at: url,
             includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]
@@ -130,14 +146,12 @@ public enum ModelManager {
         }
 
         for case let fileURL as URL in enumerator {
-            guard let resourceValues = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                  let isRegularFile = resourceValues.isRegularFile,
-                  isRegularFile,
-                  let fileSize = resourceValues.fileSize
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true,
+                  let fileSize = values.fileSize
             else {
                 continue
             }
-
             totalSize += Int64(fileSize)
         }
 

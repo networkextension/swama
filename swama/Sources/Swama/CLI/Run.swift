@@ -139,8 +139,8 @@ struct Run: AsyncParsableCommand {
     @Argument(help: "Model name or alias, e.g. qwen3 or mlx-community/Llama-3.2-1B-Instruct-4bit")
     var modelName: String
 
-    @Argument(help: "Prompt to run")
-    var prompt: String
+    @Argument(help: "Prompt to run. If omitted, reads from stdin or starts an interactive REPL on a TTY.")
+    var prompt: String?
 
     @Option(name: [.customShort("t"), .long], help: "Sampling temperature")
     var temperature: Float = 0.6
@@ -182,10 +182,39 @@ struct Run: AsyncParsableCommand {
             await ContextLimitConfig.shared.updateLimit(limit)
         }
 
+        if let prompt {
+            try await runSingle(prompt: prompt, modelName: resolvedModelName)
+            return
+        }
+
+        // No prompt argument: pipe-read on non-TTY, REPL on TTY.
+        if isatty(fileno(stdin)) == 0 {
+            let piped = readAllStdin().trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !piped.isEmpty else {
+                fputs("❌ No prompt supplied (stdin was empty).\n", stderr)
+                throw ExitCode.failure
+            }
+            try await runSingle(prompt: piped, modelName: resolvedModelName)
+            return
+        }
+
+        try await runREPL(modelName: resolvedModelName)
+    }
+
+    private func runSingle(prompt: String, modelName: String) async throws {
         if !direct {
             if await isServerRunning() {
                 do {
-                    try await runViaServer(modelName: resolvedModelName)
+                    try await runViaServer(prompt: prompt, modelName: modelName)
+                    return
+                }
+                catch {
+                    print("⚠️  Server request failed, falling back to direct execution...")
+                }
+            }
+            else if await startServerAndWait() {
+                do {
+                    try await runViaServer(prompt: prompt, modelName: modelName)
                     return
                 }
                 catch {
@@ -193,24 +222,60 @@ struct Run: AsyncParsableCommand {
                 }
             }
             else {
-                // Try to start server silently
-                if await startServerAndWait() {
-                    do {
-                        try await runViaServer(modelName: resolvedModelName)
-                        return
-                    }
-                    catch {
-                        print("⚠️  Server request failed, falling back to direct execution...")
-                    }
-                }
-                else {
-                    print("⚠️  Server startup failed, falling back to direct execution...")
-                }
+                print("⚠️  Server startup failed, falling back to direct execution...")
             }
         }
 
-        // Fallback: Direct execution
-        try await runDirectly(modelName: resolvedModelName)
+        try await runDirectly(prompt: prompt, modelName: modelName)
+    }
+
+    private func runREPL(modelName: String) async throws {
+        fputs("Interactive mode. Type your prompt and press Enter. Ctrl-D or /bye to exit.\n", stdout)
+        fflush(stdout)
+
+        // Force direct execution in REPL: server-launching prompts don't make sense
+        // for an interactive session, and they spam between every turn.
+        let useServer: Bool
+        if direct {
+            useServer = false
+        }
+        else {
+            useServer = await isServerRunning()
+        }
+
+        while true {
+            fputs(">>> ", stdout)
+            fflush(stdout)
+            guard let line = readLine(strippingNewline: true) else {
+                fputs("\n", stdout)
+                return
+            }
+
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                continue
+            }
+            if trimmed == "/bye" || trimmed == "/exit" || trimmed == "/quit" {
+                return
+            }
+
+            do {
+                if useServer {
+                    try await runViaServer(prompt: trimmed, modelName: modelName)
+                }
+                else {
+                    try await runDirectly(prompt: trimmed, modelName: modelName)
+                }
+            }
+            catch {
+                fputs("❌ \(error.localizedDescription)\n", stderr)
+            }
+        }
+    }
+
+    private func readAllStdin() -> String {
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        return String(data: data, encoding: .utf8) ?? ""
     }
 
     // MARK: - Server Detection and Management
@@ -307,7 +372,7 @@ struct Run: AsyncParsableCommand {
 
     // MARK: - Server-based Execution
 
-    private func runViaServer(modelName: String) async throws {
+    private func runViaServer(prompt: String, modelName: String) async throws {
         // Validate image files first
         try validateImageFiles()
 
@@ -363,7 +428,7 @@ struct Run: AsyncParsableCommand {
             // If server request fails, fall back to direct execution
             fputs("\n⚠️  Server request failed, falling back to direct execution...\n", stdout)
             fflush(stdout)
-            try await runDirectly(modelName: modelName)
+            try await runDirectly(prompt: prompt, modelName: modelName)
         }
     }
 
@@ -439,7 +504,7 @@ struct Run: AsyncParsableCommand {
 
     // MARK: - Direct Execution (Fallback)
 
-    private func runDirectly(modelName: String) async throws {
+    private func runDirectly(prompt: String, modelName: String) async throws {
         // Animation for model loading and response generation
         let animatedMessagePrefix = "Generating response"
         let spinnerFrames = ["/", "-", "\\", "|"]
@@ -515,57 +580,75 @@ struct Run: AsyncParsableCommand {
 
         showResponseHeader()
 
-        let output = try await modelPool.run(modelName: modelName) { runner in
-            // Create chat messages with images if provided
-            let chatMessages: [MLXLMCommon.Chat.Message] = [
-                MLXLMCommon.Chat.Message(role: .user, content: prompt, images: imagesToUse)
-            ]
-            let userInput = MLXLMCommon.UserInput(chat: chatMessages)
+        let runResult: (output: String, info: MLXLMCommon.GenerateCompletionInfo?) =
+            try await modelPool.run(modelName: modelName) { runner in
+                let chatMessages: [MLXLMCommon.Chat.Message] = [
+                    MLXLMCommon.Chat.Message(role: .user, content: prompt, images: imagesToUse)
+                ]
+                let userInput = MLXLMCommon.UserInput(chat: chatMessages)
 
-            if stream {
-                // Use streaming output for real-time response
-                let result = try await runner.runChat(
-                    userInput: userInput,
-                    parameters: .init(
-                        maxTokens: maxTokens,
-                        temperature: temperature,
-                        topP: topP,
-                        repetitionPenalty: repetitionPenalty
-                    ),
-                    onToken: { chunk in
-                        // Print each token as it's generated
-                        fputs(chunk, stdout)
-                        fflush(stdout)
-                    }
-                )
-
-                // Print newline after completion
-                fputs("\n", stdout)
-                fflush(stdout)
-
-                return result.output
-            }
-            else {
-                // Use non-streaming for complete response at once
-                let result = try await runner.runChatNonStream(
-                    userInput: userInput,
-                    parameters: .init(
-                        maxTokens: maxTokens,
-                        temperature: temperature,
-                        topP: topP,
-                        repetitionPenalty: repetitionPenalty
+                if stream {
+                    let result = try await runner.runChat(
+                        userInput: userInput,
+                        parameters: .init(
+                            maxTokens: maxTokens,
+                            temperature: temperature,
+                            topP: topP,
+                            repetitionPenalty: repetitionPenalty
+                        ),
+                        onToken: { chunk in
+                            fputs(chunk, stdout)
+                            fflush(stdout)
+                        }
                     )
-                )
 
-                return result.output
+                    fputs("\n", stdout)
+                    fflush(stdout)
+
+                    return (result.output, result.completionInfo)
+                }
+                else {
+                    let result = try await runner.runChatNonStream(
+                        userInput: userInput,
+                        parameters: .init(
+                            maxTokens: maxTokens,
+                            temperature: temperature,
+                            topP: topP,
+                            repetitionPenalty: repetitionPenalty
+                        )
+                    )
+
+                    return (result.output, result.completionInfo)
+                }
             }
-        }
 
         // For non-streaming mode, print the complete output
         if !stream {
-            print(output)
+            print(runResult.output)
+        }
+
+        if let info = runResult.info {
+            printGenerationStats(info)
         }
 
         showCompletionIndicator()
+    }
+
+    private func printGenerationStats(_ info: MLXLMCommon.GenerateCompletionInfo) {
+        let promptTok = info.promptTokenCount
+        let genTok = info.generationTokenCount
+        let promptTPS = info.promptTime > 0 ? info.promptTokensPerSecond : 0
+        let genTPS = info.generateTime > 0 ? info.tokensPerSecond : 0
+
+        let promptLine = String(
+            format: "📊 Prompt:     %d tokens, %.1f tok/s, %.2fs",
+            promptTok, promptTPS, info.promptTime
+        )
+        let genLine = String(
+            format: "📊 Generation: %d tokens, %.1f tok/s, %.2fs",
+            genTok, genTPS, info.generateTime
+        )
+        fputs("\(promptLine)\n\(genLine)\n", stdout)
+        fflush(stdout)
     }
 }

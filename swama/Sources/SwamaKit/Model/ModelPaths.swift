@@ -26,12 +26,6 @@ public enum ModelPaths {
         return home.appendingPathComponent("Documents/huggingface/models")
     }()
 
-    /// The audio/TTS models cache directory (used by MLXAudio/Hub)
-    public static let audioModelsDirectory: URL = {
-        let cachesURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        return cachesURL.appendingPathComponent("huggingface/models")
-    }()
-
     /// The actual directory used for storing new models (respects SWAMA_MODELS environment variable)
     public static var activeModelsDirectory: URL {
         customModelsDirectory ?? preferredModelsDirectory
@@ -40,39 +34,41 @@ public enum ModelPaths {
     /// Get the local directory path for a specific model, checking both preferred and legacy locations
     /// Returns the first location where the model exists, or the preferred location if neither exists
     public static func getModelDirectory(for modelName: String) -> URL {
-        // Check if it's an audio or TTS model - use audio cache directory
-        if isAudioModelName(modelName) || isTTSModelRepo(modelName) {
-            // Audio models use standard directory structure: {org}/{model}
-            // e.g., mlx-community/whisper-large-v3-turbo-4bit -> mlx-community/whisper-large-v3-turbo-4bit
-            return audioModelsDirectory.appendingPathComponent(modelName)
-        }
-
         let customPath = customModelsDirectory?.appendingPathComponent(modelName)
         let preferredPath = preferredModelsDirectory.appendingPathComponent(modelName)
         let legacyPath = legacyModelsDirectory.appendingPathComponent(modelName)
 
-        // Check if model exists in custom location first
+        // 1. Honor `.swama-meta.json` paths first (these may rewrite the path via metadata).
         if let customPath,
            FileManager.default.fileExists(atPath: customPath.appendingPathComponent(".swama-meta.json").path)
         {
             return parseModelMetadataPath(from: customPath.appendingPathComponent(".swama-meta.json"))
         }
 
-        // Check if model exists in preferred location
         if FileManager.default.fileExists(atPath: preferredPath.appendingPathComponent(".swama-meta.json").path) {
             return parseModelMetadataPath(from: preferredPath.appendingPathComponent(".swama-meta.json"))
         }
 
-        // Check if model exists in legacy location
         if FileManager.default.fileExists(atPath: legacyPath.appendingPathComponent(".swama-meta.json").path) {
             return legacyPath
         }
 
-        // If model doesn't exist in either location, and if custom path is set, return custom path for new downloads
+        // 2. Fall back to any directory that *looks* like a model dir (config.json etc.),
+        //    even without the metadata file — covers manually-placed checkouts.
+        if let customPath, isModelShapedDirectory(customPath) {
+            return customPath
+        }
+        if isModelShapedDirectory(preferredPath) {
+            return preferredPath
+        }
+        if isModelShapedDirectory(legacyPath) {
+            return legacyPath
+        }
+
+        // 3. Nothing exists yet — return the active write target for new downloads.
         if let customPath {
             return customPath
         }
-        // Else return preferred location for new downloads
         return preferredPath
     }
 
@@ -88,63 +84,92 @@ public enum ModelPaths {
     }
 
     /// Check if a model exists locally by checking for .swama-meta.json file
+    /// or for a model-shaped directory (one with config.json/tokenizer files).
     public static func modelExistsLocally(_ modelName: String) -> Bool {
-        if let ttsModel = TTSModelResolver.resolve(modelName) {
-            return ttsModelExistsLocally(kind: ttsModel.kind)
-        }
-
-        if isTTSModelRepo(modelName) {
-            return modelMetadataExists(for: modelName) ||
-                FileManager.default.fileExists(atPath: hubCacheDirectory(for: modelName).path)
-        }
-
-        if ModelAliasResolver.isAudioModel(modelName) {
-            return audioModelExistsLocally(modelName)
-        }
-
         let modelDir = getModelDirectory(for: modelName)
         let metaPath = modelDir.appendingPathComponent(".swama-meta.json").path
-        return FileManager.default.fileExists(atPath: metaPath)
+        if FileManager.default.fileExists(atPath: metaPath) {
+            return true
+        }
+        return isModelShapedDirectory(modelDir)
     }
 
-    /// Get all directories that should be scanned for models
+    /// Resolve a possibly-short model name to a full local ID by scanning all model
+    /// directories. Returns the canonical "<org>/<name>" or "<name>" form when the
+    /// input matches a locally available model.
+    ///
+    /// Matching priority:
+    /// 1. Exact match (already an `<org>/<name>` or flat layout) — returns the input.
+    /// 2. Short-name match: `<root>/<org>/<modelName>` whose last path component matches.
+    public static func resolveLocalModelID(_ modelName: String) -> String? {
+        if modelExistsLocally(modelName) {
+            return modelName
+        }
+
+        let target = modelName.lowercased()
+        for root in allModelsDirectories {
+            guard let orgDirs = try? FileManager.default.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+
+            for orgDir in orgDirs where orgDir.hasDirectoryPath {
+                let candidates = (try? FileManager.default.contentsOfDirectory(
+                    at: orgDir,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                )) ?? []
+
+                for candidate in candidates where candidate.hasDirectoryPath {
+                    if candidate.lastPathComponent.lowercased() == target,
+                       hasMetadataOrModelFiles(candidate)
+                    {
+                        return "\(orgDir.lastPathComponent)/\(candidate.lastPathComponent)"
+                    }
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private static func isModelShapedDirectory(_ url: URL) -> Bool {
+        let signals = ["config.json", "tokenizer.json", "tokenizer_config.json"]
+        for name in signals where FileManager.default
+            .fileExists(atPath: url.appendingPathComponent(name).path)
+        {
+            return true
+        }
+        return false
+    }
+
+    private static func hasMetadataOrModelFiles(_ url: URL) -> Bool {
+        if FileManager.default.fileExists(atPath: url.appendingPathComponent(".swama-meta.json").path) {
+            return true
+        }
+        return isModelShapedDirectory(url)
+    }
+
+    /// Get all directories that should be scanned for models, deduplicated by
+    /// resolved (standardized) path so the same physical directory isn't visited twice.
     public static var allModelsDirectories: [URL] {
-        var directories = [preferredModelsDirectory, legacyModelsDirectory, audioModelsDirectory]
+        var directories = [preferredModelsDirectory, legacyModelsDirectory]
         if let customDirectory = customModelsDirectory {
             directories.insert(customDirectory, at: 0)
         }
-        return directories
+
+        var seen = Set<String>()
+        return directories.filter { url in
+            seen.insert(url.standardizedFileURL.resolvingSymlinksInPath().path).inserted
+        }
     }
 
     /// Remove a model from disk
     /// Returns true if model was found and deleted, false if model wasn't found
     public static func removeModel(_ modelName: String) throws -> Bool {
-        if let ttsModel = TTSModelResolver.resolve(modelName) {
-            return removeTTSModel(kind: ttsModel.kind)
-        }
-
-        if isTTSModelRepo(modelName) {
-            var removedAny = false
-            if removeModelDirectoryIfPresent(for: modelName) {
-                removedAny = true
-            }
-
-            let hubDir = hubCacheDirectory(for: modelName)
-            if FileManager.default.fileExists(atPath: hubDir.path) {
-                try FileManager.default.removeItem(at: hubDir)
-                removedAny = true
-            }
-
-            return removedAny
-        }
-
-        // Check if it's an audio model
-        if isAudioModelName(modelName) {
-            // Audio models use HuggingFace Hub format
-            return try removeAudioModel(modelName)
-        }
-
-        // Check all possible model locations in priority order for LLM models
         let locations = [
             customModelsDirectory?.appendingPathComponent(modelName),
             preferredModelsDirectory.appendingPathComponent(modelName),
@@ -161,107 +186,10 @@ public enum ModelPaths {
 
         return false // Model not found
     }
+}
 
-    private static func ttsModelExistsLocally(kind: TTSModelKind) -> Bool {
-        let repoIds = TTSModelResolver.repoIDs(for: kind)
-        for repoId in repoIds {
-            if modelMetadataExists(for: repoId) || FileManager.default
-                .fileExists(atPath: hubCacheDirectory(for: repoId).path)
-            {
-                return true
-            }
-        }
-        return false
-    }
-
-    private static func audioModelExistsLocally(_ modelName: String) -> Bool {
-        for dir in audioModelCacheDirectories(modelName: modelName) {
-            let metaPath = dir.appendingPathComponent(".swama-meta.json").path
-            if FileManager.default.fileExists(atPath: metaPath) || FileManager.default.fileExists(atPath: dir.path) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private static func removeTTSModel(kind: TTSModelKind) -> Bool {
-        let repoIds = TTSModelResolver.repoIDs(for: kind)
-        var removedAny = false
-
-        for repoId in repoIds {
-            if removeModelDirectoryIfPresent(for: repoId) {
-                removedAny = true
-            }
-
-            let hubDir = hubCacheDirectory(for: repoId)
-            if FileManager.default.fileExists(atPath: hubDir.path) {
-                try? FileManager.default.removeItem(at: hubDir)
-                removedAny = true
-            }
-        }
-
-        return removedAny
-    }
-
-    private static func removeAudioModel(_ modelName: String) throws -> Bool {
-        let dirs = audioModelCacheDirectories(modelName: modelName)
-        guard !dirs.isEmpty else {
-            return false
-        }
-
-        var removedAny = false
-        for dir in dirs {
-            if FileManager.default.fileExists(atPath: dir.path) {
-                try FileManager.default.removeItem(at: dir)
-                removedAny = true
-            }
-        }
-
-        return removedAny
-    }
-
-    private static func audioModelCacheDirectories(modelName: String) -> [URL] {
-        guard isAudioModelName(modelName) else {
-            return []
-        }
-
-        return [
-            audioModelsDirectory.appendingPathComponent(modelName),
-            hubCacheDirectory(for: modelName),
-        ]
-    }
-
-    private static func hubCacheDirectory(for repoId: String) -> URL {
-        let hubFormattedName = repoId.replacingOccurrences(of: "/", with: "--")
-        return audioModelsDirectory.appendingPathComponent("models--\(hubFormattedName)")
-    }
-
-    private static func isAudioModelName(_ modelName: String) -> Bool {
-        let normalized = modelName.lowercased()
-        return normalized.hasPrefix("whisper-") || normalized.hasPrefix("funasr-") ||
-            normalized.hasPrefix("mlx-community/whisper") || normalized.hasPrefix("mlx-community/fun-asr")
-    }
-
-    private static func isTTSModelRepo(_ modelName: String) -> Bool {
-        let normalized = modelName.lowercased()
-        let repoIds = TTSModelKind.allCases.flatMap { TTSModelResolver.repoIDs(for: $0) }
-        return repoIds.contains(where: { $0.lowercased() == normalized })
-    }
-
-    private static func modelMetadataExists(for modelName: String) -> Bool {
-        let modelDir = getModelDirectory(for: modelName)
-        let metaPath = modelDir.appendingPathComponent(".swama-meta.json").path
-        return FileManager.default.fileExists(atPath: metaPath)
-    }
-
-    private static func removeModelDirectoryIfPresent(for modelName: String) -> Bool {
-        let modelDir = getModelDirectory(for: modelName)
-        let metaPath = modelDir.appendingPathComponent(".swama-meta.json").path
-        guard FileManager.default.fileExists(atPath: metaPath) else {
-            return false
-        }
-
-        try? FileManager.default.removeItem(at: modelDir)
-        return true
+private extension URL {
+    var hasDirectoryPath: Bool {
+        (try? resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
     }
 }

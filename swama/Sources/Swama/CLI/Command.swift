@@ -18,7 +18,6 @@ struct Swama: AsyncParsableCommand {
             MenuBar.self,
             List.self,
             Remove.self,
-            Transcribe.self,
             Create.self
         ],
         defaultSubcommand: Serve.self

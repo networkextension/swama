@@ -16,58 +16,11 @@ public enum ModelAliasResolver {
     public static func resolve(name: String) -> String {
         let lowercasedName = name.lowercased()
 
-        // Check LLM aliases first
         if let resolvedName = aliases[lowercasedName] {
             return resolvedName
         }
 
-        // Check STT (speech-to-text) model aliases
-        if let resolvedName = sttAliases[lowercasedName] {
-            return resolvedName
-        }
-
-        // Check TTS model aliases
-        if let resolvedName = ttsAliases[lowercasedName] {
-            return resolvedName
-        }
-
-        // If it's an STT/TTS model format, return as-is
-        if isAudioModel(lowercasedName) || isTTSModel(lowercasedName) {
-            return name
-        }
-
         return name
-    }
-
-    /// Check if a model name is supported by MLXAudio transcription (STT only: Whisper, FunASR)
-    public static func isAudioModel(_ modelName: String) -> Bool {
-        let lowercasedName = modelName.lowercased()
-        return lowercasedName.hasPrefix("whisper-") ||
-            lowercasedName.hasPrefix("funasr-") ||
-            sttAliases.keys.contains(lowercasedName) ||
-            sttAliases.values.contains(where: { $0.lowercased() == lowercasedName })
-    }
-
-    /// Check if a model name is a TTS (Text-to-Speech) model
-    public static func isTTSModel(_ modelName: String) -> Bool {
-        let lowercasedName = modelName.lowercased()
-        return ttsAliases.keys.contains(lowercasedName) ||
-            ttsAliases.values.contains(where: { $0.lowercased() == lowercasedName })
-    }
-
-    /// Resolve an STT model name to an MLXAudio-friendly alias if possible.
-    public static func resolveAudioModelName(_ modelName: String) -> String {
-        let lowercasedName = modelName.lowercased()
-
-        if sttAliases.keys.contains(lowercasedName) {
-            return lowercasedName
-        }
-
-        if let alias = sttAliases.first(where: { $0.value.lowercased() == lowercasedName })?.key {
-            return alias
-        }
-
-        return modelName
     }
 
     // MARK: Internal
@@ -150,99 +103,5 @@ public enum ModelAliasResolver {
         "gpt-oss": "lmstudio-community/gpt-oss-20b-MLX-8bit", // Default for "gpt-oss"
         "gpt-oss-20b": "lmstudio-community/gpt-oss-20b-MLX-8bit",
         "gpt-oss-120b": "lmstudio-community/gpt-oss-120b-MLX-8bit",
-    ]
-
-    /// STT model aliases for MLXAudio (Whisper, FunASR)
-    /// All keys should be lowercase for case-insensitive matching.
-    static let sttAliases: [String: String] = [
-        // Whisper models - default to 4bit quantization for balance of quality and size
-
-        // Tiny
-        "whisper-tiny": "mlx-community/whisper-tiny-4bit",
-        "whisper-tiny-4bit": "mlx-community/whisper-tiny-4bit",
-        "whisper-tiny-8bit": "mlx-community/whisper-tiny-8bit",
-        "whisper-tiny-fp16": "mlx-community/whisper-tiny-fp16",
-
-        // Base
-        "whisper-base": "mlx-community/whisper-base-4bit",
-        "whisper-base-4bit": "mlx-community/whisper-base-4bit",
-        "whisper-base-8bit": "mlx-community/whisper-base-8bit",
-        "whisper-base-fp16": "mlx-community/whisper-base-fp16",
-
-        // Small
-        "whisper-small": "mlx-community/whisper-small-4bit",
-        "whisper-small-4bit": "mlx-community/whisper-small-4bit",
-        "whisper-small-8bit": "mlx-community/whisper-small-8bit",
-        "whisper-small-fp16": "mlx-community/whisper-small-fp16",
-
-        // Medium
-        "whisper-medium": "mlx-community/whisper-medium-4bit",
-        "whisper-medium-4bit": "mlx-community/whisper-medium-4bit",
-        "whisper-medium-8bit": "mlx-community/whisper-medium-8bit",
-        "whisper-medium-fp16": "mlx-community/whisper-medium-fp16",
-
-        // Large
-        "whisper-large": "mlx-community/whisper-large-v3-4bit",
-        "whisper-large-v3": "mlx-community/whisper-large-v3-4bit",
-        "whisper-large-v3-4bit": "mlx-community/whisper-large-v3-4bit",
-        "whisper-large-v3-8bit": "mlx-community/whisper-large-v3-8bit",
-        "whisper-large-v3-fp16": "mlx-community/whisper-large-v3-fp16",
-
-        // Large-turbo
-        "whisper-large-turbo": "mlx-community/whisper-large-v3-turbo-4bit",
-        "whisper-large-v3-turbo": "mlx-community/whisper-large-v3-turbo-4bit",
-        "whisper-large-v3-turbo-4bit": "mlx-community/whisper-large-v3-turbo-4bit",
-        "whisper-large-v3-turbo-8bit": "mlx-community/whisper-large-v3-turbo-8bit",
-        "whisper-large-v3-turbo-fp16": "mlx-community/whisper-large-v3-turbo-fp16",
-
-        // Default
-        "whisper": "mlx-community/whisper-large-v3-4bit",
-
-        // English-only variants
-        "whisper-tiny-en": "mlx-community/whisper-tiny.en-4bit",
-        "whisper-tiny-en-4bit": "mlx-community/whisper-tiny.en-4bit",
-        "whisper-tiny-en-8bit": "mlx-community/whisper-tiny.en-8bit",
-        "whisper-tiny-en-fp16": "mlx-community/whisper-tiny.en-fp16",
-
-        "whisper-base-en": "mlx-community/whisper-base.en-4bit",
-        "whisper-base-en-4bit": "mlx-community/whisper-base.en-4bit",
-        "whisper-base-en-8bit": "mlx-community/whisper-base.en-8bit",
-        "whisper-base-en-fp16": "mlx-community/whisper-base.en-fp16",
-
-        "whisper-small-en": "mlx-community/whisper-small.en-4bit",
-        "whisper-small-en-4bit": "mlx-community/whisper-small.en-4bit",
-        "whisper-small-en-8bit": "mlx-community/whisper-small.en-8bit",
-        "whisper-small-en-fp16": "mlx-community/whisper-small.en-fp16",
-
-        "whisper-medium-en": "mlx-community/whisper-medium.en-4bit",
-        "whisper-medium-en-4bit": "mlx-community/whisper-medium.en-4bit",
-        "whisper-medium-en-8bit": "mlx-community/whisper-medium.en-8bit",
-        "whisper-medium-en-fp16": "mlx-community/whisper-medium.en-fp16",
-
-        // FunASR models
-        "funasr": "mlx-community/Fun-ASR-Nano-2512-4bit",
-        "funasr-mlt": "mlx-community/Fun-ASR-MLT-Nano-2512-4bit",
-    ]
-
-    /// TTS (Text-to-Speech) model aliases
-    /// All keys should be lowercase for case-insensitive matching.
-    static let ttsAliases: [String: String] = [
-        // Orpheus
-        "orpheus": "mlx-community/orpheus-3b-0.1-ft-4bit",
-
-        // Marvis
-        "marvis": "Marvis-AI/marvis-tts-100m-v0.2-MLX-6bit",
-
-        // Chatterbox
-        "chatterbox": "mlx-community/Chatterbox-TTS-q4",
-        "chatterbox-turbo": "mlx-community/Chatterbox-Turbo-TTS-q4",
-        "chatterbox_turbo": "mlx-community/Chatterbox-Turbo-TTS-q4",
-
-        // OuteTTS
-        "outetts": "mlx-community/Llama-OuteTTS-1.0-1B-4bit",
-
-        // CosyVoice models
-        "cosyvoice2": "mlx-community/CosyVoice2-0.5B-4bit",
-        "cosyvoice3": "mlx-community/Fun-CosyVoice3-0.5B-2512-4bit",
     ]
 }
