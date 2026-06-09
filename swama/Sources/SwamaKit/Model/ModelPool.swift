@@ -63,8 +63,29 @@ public actor ModelPool {
     // MARK: Lifecycle
 
     public init() {
+        Self.disableMetalCompileForCompatibility()
         Self.configureCacheLimit()
         // Memory management timer will be started when first accessed
+    }
+
+    /// Force MLX onto its precompiled Metal kernels for cross-machine compatibility.
+    ///
+    /// MLX's graph compiler (`mx.compile`) fuses ops such as `sigmoid * multiply` (SiLU)
+    /// into custom kernels that are JIT-compiled at runtime. On machines without the Metal
+    /// Toolchain (notably macOS 15+ end-user machines that have never had Xcode), that
+    /// runtime compilation fails with:
+    ///   `[metal::Device] Unable to load kernel ..._contiguous — Compiler encountered an internal error`
+    /// Disabling compilation routes every op through the bundled `default.metallib`, which
+    /// loads everywhere. The throughput cost for LLM inference is small (matmul/attention
+    /// dominate). Set `SWAMA_ENABLE_COMPILE=1` to opt back into kernel fusion.
+    ///
+    /// Note: MLX reads `MLX_DISABLE_COMPILE` once on the first compile call, so this must run
+    /// before any inference — `ModelPool.init` is the shared entry for both the CLI and the app.
+    private static func disableMetalCompileForCompatibility() {
+        guard ProcessInfo.processInfo.environment["SWAMA_ENABLE_COMPILE"] == nil else {
+            return
+        }
+        setenv("MLX_DISABLE_COMPILE", "1", 1)
     }
 
     /// Ensures memory management timer is running (called on first model access)
